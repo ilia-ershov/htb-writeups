@@ -6,11 +6,12 @@
 **Domain:** `airways.htb` — DC01 `192.168.100.1`, WKSTN01 `192.168.100.3`, GN01 `192.168.100.2`  
 **Starting point:** nothing (unauthenticated)
 
-RedEye is a Debian 13 host that runs GeoNetwork 4.4.11 and Rocket.Chat 8.8 next to a small raster-ingest pipeline, and it is the only door into `192.168.100.0/24`. The way in is an unauthenticated upload in GeoNetwork; an ingest pipeline and an SSH account then lead into the internal network:
+RedEye is a Debian 13 host that runs GeoNetwork 4.4.11 and Rocket.Chat 8.8 next to a small raster-ingest pipeline, and it is the only door into `192.168.100.0/24`. The way in is an unauthenticated upload in GeoNetwork, an ingest pipeline and an SSH account lead into the internal network, and Rocket.Chat's unauthenticated message bus hands out the next password:
 
 1. Unauthenticated formatter upload in GeoNetwork → XSLT with Java extension calls → command execution as `geonetwork`.
 2. Filename injection into `raster2pgsql … | psql` in the raster-ingest unit → command execution as `gisops` → `gabby.t` in `/etc/airport-gis/notify.env`, valid on the domain too.
 3. SSH forwarding with that account (nologin shell, but keys still authenticate) → SOCKS and port forwards into the internal network.
+4. Rocket.Chat's unauthenticated Moleculer TCP bus → arbitrary settings → admin account → a direct message holding `isabel.o`'s password, flagged "change at next logon".
 
 ## 1. Enumeration
 
@@ -144,4 +145,54 @@ ssh -i keys/redeye_gn01 -N geonetwork@10.129.228.56 \
 ```
 
 `pivot.py` replaces `socket.socket` with a SOCKS socket (`pysocks`), so impacket, `ldap3` and certipy all use the tunnel without further changes. Internal names do not resolve on the attacking host, so every client takes an IP plus the NetBIOS/DNS name separately (`SMBConnection(remoteHost=ip, remoteName=name)`), and impacket's default timeouts are too short for the VPN: pass 30–40 seconds.
+
+## 5. `airways.htb` as `gabby.t`
+
+`ad.py` enumerates the domain over LDAPS (`ldap3`, paged searches, `check_names=False` for the DNS and certificate classes). What matters for later:
+
+| Fact | Value |
+|---|---|
+| DC01 | Windows Server 2022 Datacenter, CA `AIRWAYS-DC01-CA` (ADCS), RDP, WinRM |
+| WKSTN01 | Windows 10, RDP; GPO sets `LmCompatibilityLevel=2` |
+| `isabel.o` | `GP Management`, `Platform Engineers`, `BUILTIN\Remote Desktop Users`; `pwdLastSet=0` |
+| password policy | complexity on, length 7, history 24, **no lockout** |
+| domain SID | `S-1-5-21-829808936-2739584302-670142182` |
+
+`nTSecurityDescriptor` comes back empty for `gabby.t` on every object, so ACLs cannot be read; no-op write probes against users, groups, GPOs and the CA were all `INSUFF_ACCESS_RIGHTS`. The domain policy requires LDAP signing and enforces channel binding (`LDAPServerIntegrity=2`, `LdapEnforceChannelBinding=2` in the Preferences `Registry.xml`), which rules out relaying NTLM into LDAP.
+
+## 6. Rocket.Chat: the unauthenticated Moleculer bus
+
+Rocket.Chat 8.8 builds its service broker with the Moleculer TCP transporter (`moleculer` 0.14.35). On this instance the transporter is `Transporters.TCP` listening on `*:41785`, without any authentication. The listener is on GN01 itself, not only on loopback, but the port is not forwarded by nginx; it is reached through the tunnel.
+
+The wire format is the TCP parser from `moleculer/src/transporters/tcp/parser.js`:
+
+```text
+byte 0      XOR of bytes 1..5
+bytes 1..4  big-endian total length (header + payload)
+byte 5      packet type (1 = EVENT)
+payload     JSON, protocol version "4"
+```
+
+The first idea, an `EVENT` named `watch.settings` for `MeteorService`, is delivered but does nothing here: the deployment uses the in-process `LocalBroker`, and events from the TCP transporter are only dispatched to services that subscribed through the transporter. What is reachable is the `matrix` service, whose `broadcast` event handler is registered for the network and forwards into `StreamerCentral.instances[streamName]`. The server-only `local` stream forwards its `broadcast` events to `api.broadcastLocal`, and that reaches `MeteorService`'s handler, which calls `settings.set(setting)`. So one packet emulates a second Rocket.Chat instance relaying a setting change:
+
+```python
+def local_setting(_id, value, client_action="updated"):
+    return event("broadcast", {
+        "streamName": "local", "eventName": "broadcast",
+        "args": [{"eventName": "watch.settings",
+                  "args": [{"clientAction": client_action,
+                            "setting": {"_id": _id, "value": value}}]}]})
+```
+
+With arbitrary settings, account registration was switched on and new accounts were given the `admin` role (`Accounts_RegistrationForm`, `Accounts_Registration_AuthenticationServices_Enabled`, `Accounts_Registration_Users_Default_Roles`; all three were set back to `Disabled` / `true` / `user` afterwards). The `busprobe1` account created this way is an administrator of the chat.
+
+Administrators see public channels and user lists, but reading a direct message requires being in the room. `users.update` accepts a new password for any user, so `owen.f` got a temporary chat password and the `owen.f` ↔ `isabel.o` conversation could be read with `im.history`:
+
+```text
+owen.f:  reset the password to ChangeTempP4ss123! ... It's set to change-at-next-logon
+```
+
+The same conversation also documents an outgoing webhook (`LEGACY-1487`) to `http://192.168.100.3:47132/`, a Python `http.server` on WKSTN01 that only ever replied `200`; it was not needed.
+
+The password and the DM are part of the image, so on a fresh instance this whole section can be skipped.
 
