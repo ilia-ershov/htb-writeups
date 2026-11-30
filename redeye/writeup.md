@@ -2,16 +2,22 @@
 
 ## Overview
 
-**Target:** `10.129.228.56` (GN01)  
+**Target:** `10.129.228.216` (GN01; a first instance at `10.129.228.56` was reset halfway through)  
 **Domain:** `airways.htb` — DC01 `192.168.100.1`, WKSTN01 `192.168.100.3`, GN01 `192.168.100.2`  
 **Starting point:** nothing (unauthenticated)
 
-RedEye is a Debian 13 host that runs GeoNetwork 4.4.11 and Rocket.Chat 8.8 next to a small raster-ingest pipeline, and it is the only door into `192.168.100.0/24`. The way in is an unauthenticated upload in GeoNetwork, an ingest pipeline and an SSH account lead into the internal network, and Rocket.Chat's unauthenticated message bus hands out the next password:
+RedEye is a Debian 13 host that runs GeoNetwork 4.4.11 and Rocket.Chat 8.8 next to a small raster-ingest pipeline, and it is the only door into `192.168.100.0/24`. The chain has three "password" problems:
 
 1. Unauthenticated formatter upload in GeoNetwork → XSLT with Java extension calls → command execution as `geonetwork`.
 2. Filename injection into `raster2pgsql … | psql` in the raster-ingest unit → command execution as `gisops` → `gabby.t` in `/etc/airport-gis/notify.env`, valid on the domain too.
 3. SSH forwarding with that account (nologin shell, but keys still authenticate) → SOCKS and port forwards into the internal network.
 4. Rocket.Chat's unauthenticated Moleculer TCP bus → arbitrary settings → admin account → a direct message holding `isabel.o`'s password, flagged "change at next logon".
+5. `isabel.o` cannot log on until the password is changed; Kerberos kpasswd is a dead end on this DC, SAMR is not.
+6. `isabel.o` is a local administrator on WKSTN01 (user flag).
+
+## Flags
+
+- **User:** `5311ce7c5317827c44be22cd0cbecb5b`
 
 ## 1. Enumeration
 
@@ -138,7 +144,7 @@ The comment above it says a real service account was never approved, so a person
 GN01 resolves and reaches the domain (DC01 `.1`, WKSTN01 `.3`). `geonetwork` has `/usr/sbin/nologin`, so there is no shell, but public-key authentication and connection forwarding still work. A key added to `/opt/geonetwork/.ssh/authorized_keys` gives a tunnel in a reconnect loop:
 
 ```bash
-ssh -i keys/redeye_gn01 -N geonetwork@10.129.228.56 \
+ssh -i keys/redeye_gn01 -N geonetwork@10.129.228.216 \
   -D 127.0.0.1:1080 \
   -L 127.0.0.1:1636:192.168.100.1:636  -L 127.0.0.1:1389:192.168.100.1:389 \
   -L 127.0.0.1:13389:192.168.100.1:3389 -L 127.0.0.1:13390:192.168.100.3:3389
@@ -195,4 +201,48 @@ owen.f:  reset the password to ChangeTempP4ss123! ... It's set to change-at-next
 The same conversation also documents an outgoing webhook (`LEGACY-1487`) to `http://192.168.100.3:47132/`, a Python `http.server` on WKSTN01 that only ever replied `200`; it was not needed.
 
 The password and the DM are part of the image, so on a fresh instance this whole section can be skipped.
+
+## 7. `isabel.o`: a correct password that cannot log on
+
+`ChangeTempP4ss123!` is right, but nothing accepts it:
+
+```text
+LDAPS simple bind            invalidCredentials
+SMB (NTLM) on DC01/WKSTN01   0xc0000224 STATUS_PASSWORD_MUST_CHANGE
+Kerberos AS                  KDC_ERR_KEY_EXPIRED (e-data carries the same 0xc0000224)
+```
+
+`pwdLastSet` is `0`, the "user must change password at next logon" state. NTLM and LDAP simple binds perform a logon, which is refused in that state.
+
+### Kerberos kpasswd: a dead end on this DC
+
+The textbook answer is RFC 3244 (kpasswd, port 464). It almost works:
+
+- The lab's clocks run **seven hours ahead** of real time, so the first `AS-REQ` is answered with `KRB_AP_ERR_SKEW`. Every `KRB-ERROR` carries the server time in `stime`, so `kpasswd.py` learns the skew from one request for a random non-existent principal and installs a stand-in for the `datetime` module inside impacket that shifts every generated timestamp. No account is touched.
+- A plain TGT request is refused with `KDC_ERR_KEY_EXPIRED` for every KDC option bit. What the KDC does answer is an `AS-REQ` that names `kadmin/changepw` as the service: it returns the ticket for the password service directly (RC4 session key, valid for two minutes).
+- The password service itself never talks back. On TCP 464 the listener completes the handshake, waits when given only a length prefix, and closes on unparsable content, but a correctly framed `AP-REQ` + `KRB-PRIV` (with or without the 2-byte lengths, key usage 7 or 11, with or without a subkey, with or without mutual authentication) gets no reply. On UDP 464 nothing is answered at all; that was verified from GN01 itself, with a valid `AS-REQ` on UDP 88 as the control.
+
+### SAMR: the way that works
+
+`SamrUnicodeChangePasswordUser2` authenticates with the old password instead of a logon, so it works while NTLM is refused. It is what Samba's `net rpc password` does, and it is callable over a NULL SMB session:
+
+```python
+smb = SMBConnection(remoteName="DC01.airways.htb", remoteHost="192.168.100.1")
+smb.login("", "")
+dce = transport.SMBTransport("DC01.airways.htb", filename="samr", smb_connection=smb).get_dce_rpc()
+dce.connect()
+dce.bind(samr.MSRPC_UUID_SAMR)
+samr.hSamrUnicodeChangePasswordUser2(dce, "\x00", "Isabel.O", oldpw, newpw)
+```
+
+The first attempt came back with `STATUS_PASSWORD_RESTRICTION`: the new password contained "Isabel", and the complexity check rejects passwords that contain part of the account's full name. With `RedEye.Nova#2026x` the return value is `0`, and an LDAPS bind as `AIRWAYS\Isabel.O` succeeds.
+
+## 8. WKSTN01: user flag
+
+`isabel.o` (SID `…-1638`) is a direct member of `BUILTIN\Administrators` on WKSTN01, so the administrative share is readable:
+
+```text
+\\WKSTN01\C$\Users\Administrator\Desktop\user.txt
+5311ce7c5317827c44be22cd0cbecb5b
+```
 
