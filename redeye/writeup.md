@@ -351,3 +351,37 @@ The rest is pass-the-hash:
 
 Domain Users to Domain Admin, with no CA restart and no interaction on the DC's side.
 
+## 11. What did not work
+
+| Idea | Why it failed |
+|---|---|
+| ACL abuse as `gabby.t` | security descriptors unreadable, every no-op write denied |
+| NTLM relay into LDAP/LDAPS | signing required and channel binding enforced |
+| ADIDNS wildcard record (the reference writeup's path) | the `airwayhtb` zone does not exist in this instance |
+| AD FS | the only relying party is Rocket.Chat |
+| Outgoing webhook listener on WKSTN01:47132 | a plain `http.server` that answers `200` to everything |
+| Kerberos kpasswd (RFC 3244) | the password service on 464 never answers, on either transport |
+| Automated RDP (alternate shell, redirected drive) | the terminal server always starts `sconfig` |
+
+## 12. State left on the lab
+
+Cleanup was deliberately skipped on the final instance.
+
+- `isabel.o`'s domain password is now `RedEye.Nova#2026x` (was `ChangeTempP4ss123!`, flagged change-at-next-logon).
+- `C:\PolicyFiles\User.xml` is most likely still present on DC01. The removal command was cancelled; the machine went offline before that could be confirmed.
+- Certificate request 15 (`User` template, names Administrator) is issued and not revoked. `adm.pfx` and `administrator.ccache` are in the working directory.
+- An RDP session for `isabel.o` may still exist on DC01 (open or disconnected); `loop.ps1` was running in it.
+- GN01: SSH key in `/opt/geonetwork/.ssh/authorized_keys`, formatter `rce1`, `/tmp/udpbridge.py` (TCP→UDP relay, still running as `geonetwork`) and `/tmp/udpprobe.py`.
+- On the first instance, which no longer exists: Rocket.Chat admin `busprobe1`, a new chat password (`Owen.Chat.Reset#2026x`) for `owen.f`, and an outgoing webhook.
+
+## Remediation
+
+- **GeoNetwork:** require an administrative authority on `POST …/api/formatters`, and compile untrusted XSLT with extension functions disabled.
+- **Ingest pipeline:** never build SQL identifiers or command lines from file names; pass the table name as a `psql` variable and reject names outside `[a-z0-9_]`.
+- **Service credentials:** do not keep a person's domain password in a config file for a bot; use a real service account.
+- **Moleculer bus:** do not listen on all interfaces without authentication.
+- **Password hygiene:** temporary passwords handed out in chat, accounts parked in "must change" state, and a person's account in local Administrators on a workstation turn one chat compromise into domain control.
+- **TameMyCerts:** restrict `C:\PolicyFiles` to Administrators and SYSTEM, and never let a policy hand the requester a foreign UPN or SID.
+- **KDC:** a certificate whose SID extension names another account should not yield that account's TGT.
+
+The CA policy directory is the codification of a simple idea: if the module reads a file whose name the attacker chooses, and the directory accepts new files, the attacker controls the policy. There is no need to write to the service or restart anything.
